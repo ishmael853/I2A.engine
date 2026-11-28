@@ -336,7 +336,7 @@ def test_finds_expired_backups(tmp_path: Path) -> None:
 
     manager = BackupManager(tmp_path)
 
-    expired = manager.find_expired_backup(max_age_days=30)
+    expired = manager.find_expired_backups(max_age_days=30)
 
     assert len(expired) == 1
     assert expired[0]["backup"] == "old.py.i2a-backup"
@@ -363,6 +363,6 @@ def test_ignores_backups_within_retention_period(
 
     manager = BackupManager(tmp_path)
 
-    expired = manager.find_expired_backup(max_age_days=30)
+    expired = manager.find_expired_backups(max_age_days=30)
 
     assert expired == []

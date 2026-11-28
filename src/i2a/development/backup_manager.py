@@ -286,7 +286,7 @@ class BackupManager:
 
         return results
 
-    def find_expired_backup(
+    def find_expired_backups(
             self,
             max_age_days: int,
     ) -> list[dict]:

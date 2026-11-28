@@ -16,6 +16,10 @@ from i2a.development.backup_cleanup import (
 from i2a.development.backup_cleanup_executor import (
     BackupCleanupExecutor,
 )
+from i2a.development.retention_policy import BackupRetentionPolicy
+from i2a.development.retention_proposal import BackupRetentionProposal
+from i2a.development.retention_approval import BackupRetentionApproval
+from i2a.development.retention_executor import BackupRetentionExecutor
 
 class DevelopmentWorkflow:
     """Coordinates the complete AI-assisted development workflow."""
@@ -55,6 +59,8 @@ class DevelopmentWorkflow:
         self.execution_completed = False
         self.pending_backup_cleanup: BackupCleanupApproval | None = None
         self.backup_cleanup_completed = False
+        self.pending_backup_retention: BackupRetentionApproval | None = None
+        self.backup_retention_completed = False
 
     def prepare(
             self,
@@ -86,6 +92,8 @@ class DevelopmentWorkflow:
         self.execution_completed = False
         self.pending_backup_cleanup = None
         self.backup_cleanup_completed = False
+        self.pending_backup_retention = None
+        self.backup_retention_completed = False
 
         plan = self.planner.create_plan(
             instruction,
@@ -159,6 +167,49 @@ class DevelopmentWorkflow:
 
         return approval.to_dict()
 
+    def prepare_backup_retention(
+            self,
+            policy: BackupRetentionPolicy | None = None,
+    ) -> dict:
+        """Prepare expired backups for independent approval."""
+
+        if self.workspace_path is None:
+            raise RuntimeError(
+                "No workspace is associated with the workflow."
+            )
+
+        policy = policy or BackupRetentionPolicy()
+
+        manager = BackupManager(self.workspace_path)
+
+        expired_backups = manager.find_expired_backups(
+            policy.max_age_days
+        )
+
+        proposal = BackupRetentionProposal(
+            workspace=str(self.workspace_path),
+            max_age_days=policy.max_age_days,
+            backups=[
+                item["backup"]
+                for item in expired_backups
+            ],
+            ages_days=[
+                item["age_seconds"] / (24 * 60 * 60)
+                for item in expired_backups
+            ],
+            reasons=[
+                f"Backup exceeds the {policy.max_age_days}-day retention period."
+                for _ in expired_backups
+            ],
+        )
+
+        approval = BackupRetentionApproval(proposal)
+
+        self.pending_backup_retention = approval
+        self.backup_retention_completed = False
+
+        return approval.to_dict()
+
     def approve_backup_cleanup(self) -> dict:
         """Approve the pending backup cleanup proposal."""
 
@@ -171,6 +222,18 @@ class DevelopmentWorkflow:
 
         return self.pending_backup_cleanup.to_dict()
 
+    def approve_backup_retention(self) -> dict:
+        """Approve the pending backup retention proposal."""
+
+        if self.pending_backup_retention is None:
+            raise RuntimeError(
+                "There is no pending backup retention proposal."
+            )
+
+        self.pending_backup_retention.approve()
+
+        return self.pending_backup_retention.to_dict()
+
     def reject_backup_cleanup(self) -> dict:
         """Reject the pending backup cleanup proposal."""
 
@@ -182,6 +245,18 @@ class DevelopmentWorkflow:
         self.pending_backup_cleanup.reject()
 
         return self.pending_backup_cleanup.to_dict()
+
+    def reject_backup_retention(self) -> dict:
+        """Reject the pending backup retention proposal."""
+
+        if self.pending_backup_retention is None:
+            raise ValueError(
+                "There is no pending backup retention proposal."
+            )
+
+        self.pending_backup_retention.reject()
+
+        return self.pending_backup_retention.to_dict()
 
 
     def approve(self) -> dict:
@@ -308,6 +383,48 @@ class DevelopmentWorkflow:
         return {
             "approval_status": self.pending_backup_cleanup.status,
             "cleanup": result,
+        }
+
+    def execute_backup_retention(self) -> dict:
+        """Execute the approved backup retention proposal."""
+
+        if self.pending_backup_retention is None:
+            raise RuntimeError(
+                "There is no backup retention proposal to execute."
+            )
+
+        if self.backup_retention_completed:
+            raise RuntimeError(
+                "The backup retention proposal has already been executed."
+            )
+
+        if (
+            self.pending_backup_retention.status
+            != BackupRetentionApproval.APPROVED
+        ):
+            raise PermissionError(
+                "The backup retention proposal has not been approved."
+            )
+
+        if self.workspace_path is None:
+            raise RuntimeError(
+                "No workspace is associated with the workflow."
+            )
+
+        executor = BackupRetentionExecutor(self.workspace_path)
+
+        result = executor.execute(
+            self.pending_backup_retention
+        )
+
+        self.backup_retention_completed = (
+            bool(result.get("successful"))
+            and not result.get("failed")
+        )
+
+        return {
+            "approval_status": self.pending_backup_retention.status,
+            "retention": result,
         }
 
     

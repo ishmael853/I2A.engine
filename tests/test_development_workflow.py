@@ -4,6 +4,8 @@ import pytest
 
 from i2a.development.approval import ProposalApproval
 from i2a.development.backup_cleanup import BackupCleanupApproval
+from i2a.development.retention_approval import BackupRetentionApproval
+from i2a.development.retention_policy import BackupRetentionPolicy
 from i2a.development.proposal import DevelopmentProposal, FileChange
 from i2a.development.workflow import DevelopmentWorkflow
 
@@ -544,4 +546,45 @@ def test_get_backup_health_returns_health_reports(
     assert result["invalid_backups"] == 0
     assert result["healthy"] is True
 
-    
+    def test_prepare_backup_retention_creates_pending_approval(
+            workspace: Path,
+            plan: dict,
+            proposal: DevelopmentProposal,
+    ) -> None:
+        workflow, _, _, _, _ = create_workflow(plan, proposal)
+
+        workflow.prepare("Build the demo application.", workspace)
+
+        result = workflow.prepare_backup_retention(
+            BackupRetentionPolicy(max_age_days=30)
+        )
+
+        assert result["status"] == BackupRetentionApproval.PENDING
+        assert result["proposal"]["workspace"] == str(workspace.resolve())
+        assert result["proposal"]["max_age_days"] == 30
+        assert result["proposal"]["backups"] == []
+        assert result["proposal"]["ages_days"] == []
+        assert result["proposal"]["reasons"] == []
+        assert workflow.pending_backup_retention is not None
+        assert (
+            workflow.pending_backup_retention.status
+            == BackupRetentionApproval.PENDING
+        )
+
+def test_approves_backup_retention(
+        workspace: Path,
+        plan: dict,
+        proposal: DevelopmentProposal,
+) -> None:
+    workflow, _, _, _, _ = create_workflow(plan, proposal)
+
+    workflow.prepare("Build the demo application.", workspace)
+    workflow.prepare_backup_retention()
+
+    result = workflow.approve_backup_retention()
+
+    assert result["status"] == BackupRetentionApproval.APPROVED
+    assert (
+        workflow.pending_backup_retention.status
+        == BackupRetentionApproval.APPROVED
+    )
