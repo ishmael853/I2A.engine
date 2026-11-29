@@ -353,3 +353,133 @@ def test_preserves_backup_when_sidecar_deletion_fails(
     assert len(result["failed"]) == 1
     assert backup.exists()
     assert metadata.exists()
+    assert backup.with_name(
+        f"{backup.name}.sha256"
+    ).exists()
+
+def test_restores_metadata_when_checksum_deletion_fails(
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approval = create_approved_proposal(tmp_path)
+
+    backup = tmp_path / "example.py.i2a-backup"
+    checksum = backup.with_name(
+        f"{backup.name}.sha256"
+    )
+    metadata = backup.with_name(
+        f"{backup.name}.metadata.json"
+    )
+
+    original_unlink = Path.unlink
+
+    def failing_unlink(
+            path: Path,
+            *args,
+            **kwargs,
+    ) -> None:
+        if path == checksum:
+            raise PermissionError(
+                "Simulated checksum deletion failure."
+            )
+
+        original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+
+    executor = BackupRetentionExecutor(tmp_path)
+    result = executor.execute(approval)
+
+    assert result["successful"] == []
+    assert len(result["failed"]) == 1
+    assert backup.exists()
+    assert checksum.exists()
+    assert metadata.exists()
+
+def test_restores_both_sidecars_when_backup_deletion_fails(
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approval = create_approved_proposal(tmp_path)
+
+    backup = tmp_path / "example.py.i2a-backup"
+    checksum = backup.with_name(
+        f"{backup.name}.sha256"
+    )
+    metadata = backup.with_name(
+        f"{backup.name}.metadata.json"
+    )
+
+    original_unlink = Path.unlink
+
+    def failing_unlink(
+            path: Path,
+            *args,
+            **kwargs,
+    ) -> None:
+        if path == backup:
+            raise PermissionError(
+                "Simulated backup deletion failure."
+            )
+
+        original_unlink(path, "unlink", failing_unlink)
+
+        executor = BackupRetentionExecutor(tmp_path)
+        result = executor.execute(approval)
+
+        assert result["successful"] == []
+        assert len(result["failed"]) == 1
+        assert backup.exists()
+        assert checksum.exists()
+        assert metadata.exists()
+
+def test_reports_sidecar_recovery_failure(
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approval = create_approved_proposal(tmp_path)
+
+    backup = tmp_path / "example.py.i2a-backup"
+    metadata = backup.with_name(
+        f"{backup.name}.metadata.json"
+    )
+
+    original_unlink = Path.unlink
+    original_open = Path.open
+
+    def failing_unlink(
+            path: Path,
+            *args,
+            **kwargs,
+    ) -> None:
+        if path == backup:
+            raise PermissionError(
+                "Simulated backup deletion failures."
+            )
+
+        original_unlink(path, *args, **kwargs)
+
+    def failing_open(
+            path: Path,
+            mode: str = "r",
+            *args,
+            **kwargs,
+    ):
+        if path == metadata and mode == "xb":
+            raise PermissionError(
+                "Simulated metadata recovery failure."
+            )
+
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+    monkeypatch.setattr(Path, "open", failing_open)
+
+    executor = BackupRetentionExecutor(tmp_path)
+    result = executor.execute(approval)
+
+    assert result["successful"] == []
+    assert len(result["failed"]) == 1
+    assert "sidecar recovery failed" in result["failed"][0]["reason"]
+    assert backup.exists()
+    assert not metadata.exists()

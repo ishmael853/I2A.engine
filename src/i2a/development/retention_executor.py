@@ -55,9 +55,52 @@ class BackupRetentionExecutor:
                     Path(relative_path)
                 )
 
-                checksum_path.unlink()
-                metadata_path.unlink()
-                backup_path.unlink()
+                checksum_content = checksum_path.read_bytes()
+                metadata_content = metadata_path.read_bytes()
+
+                deleted_sidecars = []
+
+                try:
+                    metadata_path.unlink()
+                    deleted_sidecars.append(
+                        (metadata_path, metadata_content)
+                    )
+
+                    checksum_path.unlink()
+                    deleted_sidecars.append(
+                        (checksum_path, checksum_content)
+                    )
+
+                    backup_path.unlink()
+
+                except OSError as deletion_error:
+                    recovery_errors = []
+
+                    for sidecar_path, content in reversed(
+                        deleted_sidecars
+                    ):
+                        try:
+                            if sidecar_path.is_symlink():
+                                raise ValueError(
+                                    "Cannot restore a symbolic link sidecar."
+                                )
+
+                            if not sidecar_path.exists():
+                                with sidecar_path.open("xb") as file:
+                                    file.write(content)
+
+                        except (OSError, ValueError) as recovery_error:
+                            recovery_errors.append(
+                                f"{sidecar_path.name}: {recovery_error}"
+                            )
+
+                    if recovery_errors:
+                        raise OSError(
+                            f"{deletion_error}; sidecar recovery failed: "
+                            f"{'; '.join(recovery_errors)}"
+                        ) from deletion_error
+
+                    raise
 
                 results["successful"].append(relative_path)
 
