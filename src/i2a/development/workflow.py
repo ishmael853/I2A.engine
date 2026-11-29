@@ -417,10 +417,7 @@ class DevelopmentWorkflow:
             self.pending_backup_retention
         )
 
-        self.backup_retention_completed = (
-            bool(result.get("successful"))
-            and not result.get("failed")
-        )
+        self.backup_retention_completed = not result.get("failed")
 
         return {
             "approval_status": self.pending_backup_retention.status,

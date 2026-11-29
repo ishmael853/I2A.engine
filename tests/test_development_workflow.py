@@ -1,4 +1,7 @@
 from pathlib import Path
+import json
+import hashlib
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -571,6 +574,136 @@ def test_get_backup_health_returns_health_reports(
             == BackupRetentionApproval.PENDING
         )
 
+def test_prepare_backup_retention_finds_expired_backup(
+        workspace: Path,
+        plan: dict,
+        proposal: DevelopmentProposal,
+) -> None:
+    workflow, _, _, _, _ = create_workflow(plan, proposal)
+
+    workflow.prepare("Build the demo application.", workspace)
+
+    backup = workspace / "old.py.i2a-backup"
+    backup.write_text("old_content", encoding="utf-8")
+
+    metadata = {
+        "created_at": (
+            datetime.now(timezone.utc) - timedelta(days=35)
+        ).isoformat()
+    }
+
+    metadata_path = backup.with_name(
+        f"{backup.name}.metadata.json"
+    )
+    metadata_path.write_text(
+        json.dumps(metadata),
+        encoding="utf-8",
+    )
+
+    result = workflow.prepare_backup_retention(
+        BackupRetentionPolicy(max_age_days=30)
+    )
+
+    assert result["proposal"]["backups"] == [
+        "old.py.i2a-backup"
+    ]
+    assert result["proposal"]["ages_days"][0] == pytest.approx(
+        35,
+        abs=0.01,
+    )
+    assert result["proposal"]["reasons"] == [
+        "Backup exceeds the 30-day retention period."
+    ]
+
+def test_execute_approved_retention_removes_expired_backup(
+        workspace: Path,
+        plan: dict,
+        proposal: DevelopmentProposal,
+) -> None:
+    workflow, _, _, _, _ = create_workflow(plan, proposal)
+
+    workflow.prepare("Build the demo application.", workspace)
+
+    backup = workspace / "old.py.i2a-backup"
+    content = "old backup content"
+    backup.write_text(content, encoding="utf-8")
+
+    checksum = hashlib.sha256(
+        content.encode("utf-8")
+    ).hexdigest()
+
+    checksum_path = backup.with_name(
+        f"{backup.name}.sha256"
+    )
+    checksum_path.write_text(checksum, encoding="utf-8")
+
+    metadata = {
+        "created_at": (
+            datetime.now(timezone.utc) - timedelta(days=35)
+        ).isoformat()
+    }
+
+    metadata_path = backup.with_name(
+        f"{backup.name}.metadata.json"
+    )
+    metadata_path.write_text(
+        json.dumps(metadata),
+        encoding="utf-8",
+    )
+
+    workflow.prepare_backup_retention(
+        BackupRetentionPolicy(max_age_days=30)
+    )
+    workflow.approve_backup_retention()
+
+    result = workflow.execute_backup_retention()
+
+    assert result["approval_status"] == BackupRetentionApproval.APPROVED
+    assert result["retention"]["successful"] == [
+        "old.py.i2a-backup"
+    ]
+    assert result["retention"]["failed"] == []
+
+    assert not backup.exists()
+    assert not checksum_path.exists()
+    assert not metadata_path.exists()
+    assert workflow.backup_retention_completed is True
+
+def test_prepare_backup_retention_ignores_recent_backup(
+        workspace: Path,
+        plan: dict,
+        proposal: DevelopmentProposal,
+) -> None:
+    workflow, _, _, _, _ = create_workflow(plan, proposal)
+
+    workflow.prepare("Build the demo application.", workspace)
+
+    backup = workspace / "recent.py.i2a-backup"
+    backup.write_text("recent content", encoding="utf-8")
+
+    metadata = {
+        "created_at": (
+            datetime.now(timezone.utc) - timedelta(days=5)
+        ).isoformat()
+    }
+
+    metadata_path = backup.with_name(
+        f"{backup.name}.metadata.json"
+    )
+    metadata_path.write_text(
+        json.dumps(metadata),
+        encoding="utf-8",
+    )
+
+    result = workflow.prepare_backup_retention(
+        BackupRetentionPolicy(max_age_days=30)
+    )
+
+    assert result["proposal"]["backups"] == []
+    assert result["proposal"]["ages_days"] == []
+    assert result["proposal"]["reasons"] == []
+    assert backup.exists()
+
 def test_approves_backup_retention(
         workspace: Path,
         plan: dict,
@@ -588,3 +721,134 @@ def test_approves_backup_retention(
         workflow.pending_backup_retention.status
         == BackupRetentionApproval.APPROVED
     )
+
+def test_rejects_backup_retention(
+        workspace: Path,
+        plan: dict,
+        proposal: DevelopmentProposal,
+) -> None:
+    workflow, _, _, _, _ = create_workflow(plan, proposal)
+
+    workflow.prepare("Build the demo application.", workspace)
+    workflow.prepare_backup_retention()
+
+    result = workflow.reject_backup_retention()
+
+    assert result["status"] == BackupRetentionApproval.REJECTED
+    assert (
+        workflow.pending_backup_retention.status
+        == BackupRetentionApproval.REJECTED
+    )
+
+def test_rejected_retention_preserves_expired_backup(
+        workspace: Path,
+        plan: dict,
+        proposal: DevelopmentProposal,
+) -> None:
+    workflow, _, _, _, _ = create_workflow(plan, proposal)
+
+    workflow.prepare("Build the demo application.", workspace)
+
+    backup = workspace / "old.py.i2a-backup"
+    content = "old backup content"
+    backup.write_text(content, encoding="utf-8")
+
+    checksum = hashlib.sha256(
+        content.encode("utf-8")
+    ).hexdigest()
+
+    checksum_path = backup.with_name(
+        f"{backup.name}.sha256"
+    )
+    checksum_path.write_text(checksum, encoding="utf-8")
+
+    metadata = {
+        "created_at": (
+            datetime.now(timezone.utc) - timedelta(days=35)
+        ).isoformat()
+    }
+
+    metadata_path = backup.with_name(
+        f"{backup.name}.metadata.json"
+    )
+    metadata_path.write_text(
+        json.dumps(metadata),
+        encoding="utf-8",
+    )
+
+    workflow.prepare_backup_retention(
+        BackupRetentionPolicy(max_age_days=30)
+    )
+    workflow.reject_backup_retention()
+
+    with pytest.raises(PermissionError):
+        workflow.execute_backup_retention()
+
+    assert backup.exists()
+    assert checksum_path.exists()
+    assert metadata_path.exists()
+    assert workflow.backup_retention_completed is False
+
+def test_execute_backup_retention_requires_approval(
+        workspace: Path,
+        plan: dict,
+        proposal: DevelopmentProposal,
+) -> None:
+    workflow, _, _, _, _ = create_workflow(plan, proposal)
+
+    workflow.prepare("Build the demo application.", workspace)
+    workflow.prepare_backup_retention()
+
+    with pytest.raises(PermissionError):
+        workflow.execute_backup_retention()
+
+def test_execute_approved_backup_retention(
+        workspace: Path,
+        plan: dict,
+        proposal: DevelopmentProposal,
+) -> None:
+    workflow, _, _, _, _ = create_workflow(plan, proposal)
+
+    workflow.prepare("Build the demo application.", workspace)
+    workflow.prepare_backup_retention()
+
+    workflow.approve_backup_retention()
+
+    result = workflow.execute_backup_retention()
+
+    assert result["approval_status"] == BackupRetentionApproval.APPROVED
+    assert result["retention"]["successful"] == []
+    assert result["retention"]["failed"] == []
+
+def test_execute_backup_retention_cannot_run_twice(
+        workspace: Path,
+        plan: dict,
+        proposal: DevelopmentProposal,
+) -> None:
+    workflow, _, _, _, _ = create_workflow(plan, proposal)
+
+    workflow.prepare("Build the demo application.", workspace)
+    workflow.prepare_backup_retention()
+    workflow.approve_backup_retention()
+
+    workflow.execute_backup_retention()
+
+    with pytest.raises(RuntimeError):
+        workflow.execute_backup_retention()
+
+def test_prepare_resets_backup_retention_state(
+        workspace: Path,
+        plan: dict,
+        proposal: DevelopmentProposal,
+) -> None:
+    workflow, _, _, _, _ = create_workflow(plan, proposal)
+
+    workflow.prepare("Build the demo application", workspace)
+    workflow.prepare_backup_retention()
+    workflow.approve_backup_retention()
+    workflow.execute_backup_retention()
+
+    workflow.prepare("Build another demo application.", workspace)
+
+    assert workflow.pending_backup_retention is None
+    assert workflow.backup_retention_completed is False
