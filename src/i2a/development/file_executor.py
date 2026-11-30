@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from i2a.development.approval import ProposalApproval
+from i2a.development.backup_transaction import BackupTransaction
 from i2a.development.proposal_validator import ProposalValidator
 
 
@@ -130,6 +131,8 @@ class FileChangeExecutor:
     def _create_backup(self, target: Path) -> Path:
         """Create a backup and store its checksum and creation time."""
 
+        transaction = BackupTransaction.create(target)
+
         backup_path = target.with_name(
             f"{target.name}.i2a-backup"
         )
@@ -155,9 +158,11 @@ class FileChangeExecutor:
                 f"Backup metadata already exists: {metadata_path}"
             )
 
-        shutil.copy2(target, backup_path)
-
         try:
+            transaction.begin()
+
+            shutil.copy2(target, backup_path)
+
             checksum = self._calculate_checksum(backup_path)
 
             checksum_path.write_text(
@@ -174,10 +179,13 @@ class FileChangeExecutor:
                 encoding="utf-8",
             )
 
+            transaction.complete()
+
         except OSError:
             backup_path.unlink(missing_ok=True)
             checksum_path.unlink(missing_ok=True)
             metadata_path.unlink(missing_ok=True)
+            transaction.complete()
             raise
 
         return backup_path

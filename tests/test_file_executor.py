@@ -7,6 +7,7 @@ from i2a.development.proposal import (
     FileChange,
 )
 from pathlib import Path
+from i2a.development import file_executor as executor_module
 
 
 def create_approval(changes):
@@ -254,6 +255,40 @@ def test_restores_file_from_backup(tmp_path):
     assert existing_file.read_text(encoding="utf-8") == "Original"
     assert backup_file.exists()
 
+def test_removes_partial_backup_when_copy_fails(
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor = FileChangeExecutor()
+
+    existing_file = tmp_path / "main.py"
+    existing_file.write_text("original", encoding="utf-8")
+
+    backup_file = tmp_path / "main.py.i2a-backup"
+
+    def failing_copy(source, destination):
+        Path(destination).write_text(
+            "partial backup",
+            encoding="utf-8",
+        )
+        raise OSError("Simulated backup copy failure.")
+
+    monkeypatch.setattr(
+        executor_module.shutil,
+        "copy2",
+        failing_copy,
+    )
+
+    with pytest.raises(
+        OSError,
+        match="Simulated backup copy failure",
+    ):
+        executor._create_backup(existing_file)
+
+    assert not backup_file.exists()
+    marker_file = tmp_path / "main.py.i2a-backup.transaction.json"
+    assert not marker_file.exists()
+
 def test_rejects_corrupted_backup(tmp_path):
     executor = FileChangeExecutor()
 
@@ -477,3 +512,80 @@ def test_reports_missing_backup_during_rollback(tmp_path):
     assert errors[0]["file_path"] == "main.py"
     assert "Backup file is missing" in errors[0]["error"]
     assert target.read_text(encoding="utf-8") == "Updated"
+
+def test_removes_backup_when_checksum_write_fails(
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor = FileChangeExecutor()
+
+    existing_file = tmp_path / "main.py"
+    existing_file.write_text("Iriginal", encoding="utf-8")
+
+    backup_file = tmp_path / "main.py.i2a-backup"
+
+    def failing_write_text(self, *args, **kwargs):
+        raise OSError("Simulated checksum write failure.")
+
+    monkeypatch.setattr(
+        Path,
+        "write_text",
+        failing_write_text,
+    )
+
+    with pytest.raises(
+        OSError,
+        match="Simulated checksum write failure",
+    ):
+        executor._create_backup(existing_file)
+
+def test_removes_backup_and_checksum_when_metadata_write_fails(
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor = FileChangeExecutor()
+
+    existing_file = tmp_path / "main.py"
+    existing_file.write_text("Original", encoding="utf-8")
+
+    backup_file = tmp_path / "main.py.i2a-backup"
+    checksum_file = backup_file.with_name(
+        f"{backup_file.name}.sha256"
+    )
+
+    original_write_text = Path.write_text
+
+    def failing_metadata_write(self, data, *args, **kwargs):
+        if self.name.endswith(".metadata.json"):
+            raise OSError("Simulated metadata write failure.")
+
+        return original_write_text(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(
+        Path,
+        "write_text",
+        failing_metadata_write,
+    )
+
+    with pytest.raises(
+        OSError,
+        match="Simulated metadata write failure",
+    ):
+        executor._create_backup(existing_file)
+
+    assert not backup_file.exists()
+    assert not checksum_file.exists()
+
+def test_removes_transaction_marker_after_successful_backup(
+        tmp_path: Path,
+) -> None:
+    executor = FileChangeExecutor()
+
+    existing_file = tmp_path / "main.py"
+    existing_file.write_text("Original", encoding="utf-8")
+
+    executor._create_backup(existing_file)
+
+    marker_file = tmp_path / "main.py.i2a-backup.transaction.json"
+
+    assert not marker_file.exists()
