@@ -11,6 +11,9 @@ from i2a.development.retention_approval import BackupRetentionApproval
 from i2a.development.retention_policy import BackupRetentionPolicy
 from i2a.development.proposal import DevelopmentProposal, FileChange
 from i2a.development.workflow import DevelopmentWorkflow
+from i2a.development.workflow_execution_journal import (
+    WorkflowExecutionJournal,
+)
 
 class FakePlanner:
     def __init__(self, plan: dict) -> None:
@@ -77,9 +80,10 @@ class FakeExecutor:
         self.received_workspace = None
         self.result = result
 
-    def execute(self, approval, workspace_path):
+    def execute(self, approval, workspace_path, journal=None):
         self.received_approval = approval
         self.received_workspace = workspace_path
+        self.received_journal = journal
 
         if self.result is not None:
             return self.result
@@ -263,6 +267,17 @@ def test_execute_after_approval(
     assert result["execution"]["results"][0]["status"] == "success"
     assert executor.received_approval is workflow.pending_approval
     assert executor.received_workspace == workspace.resolve()
+    assert executor.received_journal is not None
+    assert Path(result["journal_path"]).is_file()
+    assert result["execution_id"] == (
+        executor.received_journal.data["execution_id"]
+    )
+
+    journal = WorkflowExecutionJournal.load(
+        result["journal_path"]
+    )
+
+    assert journal.data["status"] == "completed"
 
 
 def test_prepare_rejects_missing_workspace(
@@ -421,6 +436,12 @@ def test_execute_does_not_mark_failed_execution_as_completed(
 
     assert result["execution"]["results"][0]["status"] == "failed"
     assert workflow.execution_completed is False
+
+    journal = WorkflowExecutionJournal.load(
+        result["journal_path"]
+    )
+
+    assert journal.data["status"] == "failed"
 
 def test_execute_does_not_mark_rolled_back_execution_as_completed(
         workspace,
@@ -852,3 +873,121 @@ def test_prepare_resets_backup_retention_state(
 
     assert workflow.pending_backup_retention is None
     assert workflow.backup_retention_completed is False
+
+def test_find_incomplete_workflows_through_development_workflow(
+    tmp_path,
+):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    journal = WorkflowExecutionJournal.create(
+        workspace,
+        "Demo Project",
+        [
+            {
+                "operation": "create",
+                "file_path": "app.py",
+            }
+        ],
+    )
+
+    journal.set_workflow_status("in_progress")
+
+    workflow = DevelopmentWorkflow()
+
+    result = workflow.find_incomplete_workflows(workspace)
+
+    assert result["workflows"] == [str(journal.journal_path)]
+    assert result["invalid_journals"] == []
+
+
+def test_inspect_workflow_recovery_through_development_workflow(
+    tmp_path,
+):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    journal = WorkflowExecutionJournal.create(
+        workspace,
+        "Demo Project",
+        [
+            {
+                "operation": "modify",
+                "file_path": "app.py",
+            }
+        ],
+    )
+
+    journal.set_workflow_status("interrupted")
+    journal.set_operation_status(0, "uncertain")
+
+    workflow = DevelopmentWorkflow()
+
+    result = workflow.inspect_workflow_recovery(
+        journal.journal_path,
+        workspace,
+    )
+
+    assert result["execution_id"] == journal.data["execution_id"]
+    assert result["status"] == "interrupted"
+    assert result["requires_recovery"] is True
+    assert len(result["operations_requiring_attention"]) == 1
+
+
+def test_recovery_inspection_does_not_modify_journal(
+    tmp_path,
+):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    journal = WorkflowExecutionJournal.create(
+        workspace,
+        "Demo Project",
+        [
+            {
+                "operation": "create",
+                "file_path": "app.py",
+            }
+        ],
+    )
+
+    journal.set_workflow_status("in_progress")
+
+    before = journal.journal_path.read_text(encoding="utf-8")
+
+    workflow = DevelopmentWorkflow()
+
+    workflow.inspect_workflow_recovery(
+        journal.journal_path,
+        workspace,
+    )
+
+    after = journal.journal_path.read_text(encoding="utf-8")
+
+    assert after == before
+
+
+def test_recovery_inspection_works_without_prepared_proposal(
+    tmp_path,
+):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    journal = WorkflowExecutionJournal.create(
+        workspace,
+        "Demo Project",
+        [
+            {
+                "operation": "create",
+                "file_path": "app.py",
+            }
+        ],
+    )
+
+    journal.set_workflow_status("in_progress")
+
+    workflow = DevelopmentWorkflow()
+
+    result = workflow.find_incomplete_workflows(workspace)
+
+    assert result["workflows"] == [str(journal.journal_path)]

@@ -9,6 +9,9 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from i2a.development.approval import ProposalApproval
 from i2a.development.backup_transaction import BackupTransaction
 from i2a.development.proposal_validator import ProposalValidator
+from i2a.development.workflow_execution_journal import (
+    WorkflowExecutionJournal,
+)
 
 
 class FileChangeExecutor:
@@ -285,6 +288,7 @@ class FileChangeExecutor:
         self,
         approval: ProposalApproval,
         workspace_path: str | Path,
+        journal: WorkflowExecutionJournal | None = None,
     ) -> dict:
         """Apply a previously approved development proposal."""
 
@@ -352,11 +356,28 @@ class FileChangeExecutor:
         results = []
         completed_operations = []
 
-        for change, target in operations:
+        for index, (change, target) in enumerate(operations):
             backup_path = None
             created_target = False
 
             try:
+                before_checksum = None
+
+                if change.operation == "modify":
+                    before_checksum = self._calculate_checksum(target)
+
+                expected_checksum = hashlib.sha256(
+                    change.content.encode("utf-8")
+                ).hexdigest()
+
+                if journal is not None:
+                    journal.set_operation_status(
+                        index,
+                        "in_progress",
+                        before_checksum=before_checksum,
+                        expected_checksum=expected_checksum,
+                    )
+
                 if change.operation == "create":
                     file = target.open(
                         "x",
@@ -375,6 +396,19 @@ class FileChangeExecutor:
                 completed_operations.append(
                     (change, target, backup_path)
                 )
+
+                if journal is not None:
+                    journal.set_operation_status(
+                        index,
+                        "success",
+                        before_checksum=before_checksum,
+                        expected_checksum=expected_checksum,
+                        backup_path=(
+                            str(backup_path)
+                            if backup_path is not None
+                            else None
+                        ),
+                    )
 
                 results.append({
                     "file_path": change.file_path,
@@ -412,6 +446,25 @@ class FileChangeExecutor:
                             result["status"] = "rollback_failed"
                             break
 
+                if journal is not None:
+                    journal.set_operation_status(
+                        index,
+                        "uncertain" if (
+                            created_target
+                            and any(
+                                item["file_path"] == change.file_path
+                                for item in rollback_errors
+                            )
+                        ) else "failed",
+                        before_checksum=before_checksum,
+                        expected_checksum=expected_checksum,
+                        backup_path=(
+                            str(backup_path)
+                            if backup_path is not None
+                            else None
+                        ),
+                    )
+
                 results.append({
                     "file_path": change.file_path,
                     "operation": change.operation,
@@ -427,7 +480,31 @@ class FileChangeExecutor:
                         "error": rollback_error["error"],
                     })
 
-                    break
+                if journal is not None:
+                    for completed_index, (
+                        completed_change,
+                        completed_target,
+                        completed_backup_path,
+                    ) in enumerate(completed_operations):
+
+                        rollback_failed = any(
+                            item["file_path"] == completed_change.file_path
+                            for item in rollback_errors
+                        )
+
+                        journal.set_operation_status(
+                            completed_index,
+                            (
+                                "rollback_failed"
+                                if rollback_failed
+                                else "rolled_back"
+                            ),
+                            backup_path=(
+                                str(completed_backup_path)
+                                if completed_backup_path is not None
+                                else None
+                            ),
+                        )
 
         return {
             "project_name": approval.proposal.project_name,

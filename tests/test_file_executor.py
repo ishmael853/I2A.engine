@@ -8,6 +8,9 @@ from i2a.development.proposal import (
 )
 from pathlib import Path
 from i2a.development import file_executor as executor_module
+from i2a.development.workflow_execution_journal import (
+    WorkflowExecutionJournal,
+)
 
 
 def create_approval(changes):
@@ -22,6 +25,20 @@ def create_approval(changes):
 
     return approval
 
+def create_journal(tmp_path, approval):
+    operations = [
+        {
+            "operation": change.operation,
+            "file_path": change.file_path,
+        }
+        for change in approval.proposal.changes
+    ]
+
+    return WorkflowExecutionJournal.create(
+        tmp_path,
+        approval.proposal.project_name,
+        operations,
+    )
 
 def test_creates_file_in_workspace(tmp_path):
     executor = FileChangeExecutor()
@@ -589,3 +606,138 @@ def test_removes_transaction_marker_after_successful_backup(
     marker_file = tmp_path / "main.py.i2a-backup.transaction.json"
 
     assert not marker_file.exists()
+
+
+def test_records_successful_create_in_journal(tmp_path):
+    executor = FileChangeExecutor()
+
+    approval = create_approval(
+        [
+            FileChange(
+                operation="create",
+                file_path="main.py",
+                content="print('Hello')",
+                reason="Create the entry point.",
+            )
+        ]
+    )
+
+    journal = create_journal(tmp_path, approval)
+
+    executor.execute(approval, tmp_path, journal=journal)
+
+    loaded = WorkflowExecutionJournal.load(journal.journal_path)
+    operation = loaded.data["operations"][0]
+
+    assert operation["status"] == "success"
+    assert operation["before_checksum"] is None
+    assert operation["expected_checksum"] is not None
+
+
+def test_records_successful_modify_in_journal(tmp_path):
+    executor = FileChangeExecutor()
+
+    target = tmp_path / "main.py"
+    target.write_text("Original", encoding="utf-8")
+
+    approval = create_approval(
+        [
+            FileChange(
+                operation="modify",
+                file_path="main.py",
+                content="Updated",
+                reason="Update the application.",
+            )
+        ]
+    )
+
+    journal = create_journal(tmp_path, approval)
+
+    executor.execute(approval, tmp_path, journal=journal)
+
+    loaded = WorkflowExecutionJournal.load(journal.journal_path)
+    operation = loaded.data["operations"][0]
+
+    assert operation["status"] == "success"
+    assert operation["before_checksum"] is not None
+    assert operation["expected_checksum"] is not None
+    assert operation["backup_path"] == str(tmp_path / "main.py.i2a-backup")
+
+
+def test_records_failed_operation_in_journal(tmp_path, monkeypatch):
+    executor = FileChangeExecutor()
+
+    target = tmp_path / "main.py"
+    target.write_text("Original", encoding="utf-8")
+
+    approval = create_approval(
+        [
+            FileChange(
+                operation="modify",
+                file_path="main.py",
+                content="Updated",
+                reason="Update the application.",
+            )
+        ]
+    )
+
+    journal = create_journal(tmp_path, approval)
+
+    def failing_atomic_write(target, content):
+        raise OSError("Simulated write failure.")
+
+    monkeypatch.setattr(
+        executor,
+        "_atomic_write",
+        failing_atomic_write,
+    )
+
+    executor.execute(approval, tmp_path, journal=journal)
+
+    loaded = WorkflowExecutionJournal.load(journal.journal_path)
+
+    assert loaded.data["operations"][0]["status"] == "failed"
+    assert target.read_text(encoding="utf-8") == "Original"
+
+
+def test_records_successful_rollback_in_journal(
+    tmp_path,
+    monkeypatch,
+):
+    executor = FileChangeExecutor()
+
+    approval = create_approval(
+        [
+            FileChange(
+                operation="create",
+                file_path="first.py",
+                content="First",
+                reason="Create first file.",
+            ),
+            FileChange(
+                operation="create",
+                file_path="second.py",
+                content="Second",
+                reason="Create second file.",
+            ),
+        ]
+    )
+
+    journal = create_journal(tmp_path, approval)
+
+    original_open = Path.open
+
+    def failing_open(path, mode="r", *args, **kwargs):
+        if path == tmp_path / "second.py" and mode == "x":
+            raise OSError("Simulated creation failure.")
+
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", failing_open)
+
+    executor.execute(approval, tmp_path, journal=journal)
+
+    loaded = WorkflowExecutionJournal.load(journal.journal_path)
+
+    assert loaded.data["operations"][0]["status"] == "rolled_back"
+    assert loaded.data["operations"][1]["status"] == "failed"

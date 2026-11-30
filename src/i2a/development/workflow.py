@@ -20,6 +20,12 @@ from i2a.development.retention_policy import BackupRetentionPolicy
 from i2a.development.retention_proposal import BackupRetentionProposal
 from i2a.development.retention_approval import BackupRetentionApproval
 from i2a.development.retention_executor import BackupRetentionExecutor
+from i2a.development.workflow_execution_journal import (
+    WorkflowExecutionJournal,
+)
+from i2a.development.workflow_recovery import (
+    DevelopmentWorkflowRecovery,
+)
 
 class DevelopmentWorkflow:
     """Coordinates the complete AI-assisted development workflow."""
@@ -148,6 +154,57 @@ class DevelopmentWorkflow:
         manager = BackupManager(self.workspace_path)
 
         return manager.create_health_report().to_dict()
+
+    def find_incomplete_workflows(
+        self,
+        workspace_path: str | Path | None = None,
+    ) -> dict:
+        """Find incomplete workflows and report invalid journals."""
+
+        workspace = (
+            Path(workspace_path).expanduser().resolve()
+            if workspace_path is not None
+            else self.workspace_path
+        )
+
+        if workspace is None:
+            raise RuntimeError(
+                "No workspace is associated with the workflow."
+            )
+
+        recovery = DevelopmentWorkflowRecovery(workspace)
+
+        journals = recovery.find_incomplete_workflows()
+
+        return {
+            "workflows": [
+                str(journal)
+                for journal in journals
+            ],
+            "invalid_journals": recovery.invalid_journals,
+        }
+
+    def inspect_workflow_recovery(
+        self,
+        journal_path: str | Path,
+        workspace_path: str | Path | None = None,
+    ) -> dict:
+        """Inspect a workflow journal without modifying it."""
+
+        workspace = (
+            Path(workspace_path).expanduser().resolve()
+            if workspace_path is not None
+            else self.workspace_path
+        )
+
+        if workspace is None:
+            raise RuntimeError(
+                "No workspace is associated with the workflow."
+            )
+
+        recovery = DevelopmentWorkflowRecovery(workspace)
+
+        return recovery.inspect_workflow(journal_path)
 
     def prepare_backup_cleanup(self) -> dict:
         """Prepare a backup proposal for independent approval."""
@@ -424,8 +481,7 @@ class DevelopmentWorkflow:
             "retention": result,
         }
 
-    
-    def execute(self) ->  dict:
+    def execute(self) -> dict:
         """Execute the approved development proposal."""
 
         if self.pending_approval is None:
@@ -440,7 +496,7 @@ class DevelopmentWorkflow:
 
         if self.pending_approval.status != ProposalApproval.APPROVED:
             raise PermissionError(
-                "The development proposal has not been approved"
+                "The development proposal has not been approved."
             )
 
         if self.workspace_path is None:
@@ -450,22 +506,50 @@ class DevelopmentWorkflow:
 
         self._verify_preview()
 
-        result = self.executor.execute(
-            self.pending_approval,
-            self.workspace_path,
-        )
-
-        statuses = [
-            item.get("status")
-            for item in result.get("results", [])
+        journal_operations = [
+            {
+                "operation": change.operation,
+                "file_path": change.file_path,
+            }
+            for change in self.pending_approval.proposal.changes
         ]
 
-        self.execution_completed = (
-            bool(statuses)
-            and all(status == "success" for status in statuses)
+        journal = WorkflowExecutionJournal.create(
+            self.workspace_path,
+            self.pending_approval.proposal.project_name,
+            journal_operations,
         )
+
+        journal.set_workflow_status("in_progress")
+
+        try:
+            result = self.executor.execute(
+                self.pending_approval,
+                self.workspace_path,
+                journal=journal,
+            )
+
+            statuses = [
+                item.get("status")
+                for item in result.get("results", [])
+            ]
+
+            self.execution_completed = (
+                bool(statuses)
+                and all(status == "success" for status in statuses)
+            )
+
+            journal.set_workflow_status(
+                "completed" if self.execution_completed else "failed"
+            )
+
+        except Exception:
+            journal.set_workflow_status("failed")
+            raise
 
         return {
             "approval_status": self.pending_approval.status,
             "execution": result,
+            "journal_path": str(journal.journal_path),
+            "execution_id": journal.data["execution_id"],
         }
